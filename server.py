@@ -1,5 +1,6 @@
 import os, json, sqlite3, secrets, hashlib, hmac, time, re, base64, io, csv, mimetypes, threading
 from pathlib import Path
+from contextlib import contextmanager
 from urllib.parse import parse_qs
 from http.cookies import SimpleCookie
 from wsgiref.simple_server import make_server, WSGIServer
@@ -7,6 +8,8 @@ from socketserver import ThreadingMixIn
 from PIL import Image, ImageOps
 ROOT=Path(__file__).resolve().parent; PUBLIC=ROOT/'public'
 DATA=Path(os.getenv('DATA_DIR',str(ROOT/'data'))); DATA.mkdir(parents=True,exist_ok=True)
+DATABASE_URL=os.getenv('DATABASE_URL','').strip()
+if os.getenv('RENDER') and not DATABASE_URL: raise RuntimeError('DATABASE_URL must be configured on Render')
 DB=DATA/'initiative.sqlite3'; PASSWORD=os.getenv('ADMIN_PASSWORD',''); SECURE=os.getenv('COOKIE_SECURE','0')=='1'
 ORIGIN=(os.getenv('PUBLIC_ORIGIN') or os.getenv('RENDER_EXTERNAL_URL') or '').rstrip('/')
 ROLES=['طلاب وطالبات','أولياء الأمور','معلمات ومعلمون','إداريات وإداريون','مشرفون تربويون','منسوبو إدارة التعليم','أفراد المجتمع']
@@ -15,13 +18,34 @@ ANSWERS=[1,0,2,1,0]
 LIMIT=threading.Lock(); HITS={}
 Image.MAX_IMAGE_PIXELS=12_000_000
 
+class PgConnection:
+ def __init__(self,c): self.c=c
+ def execute(self,query,args=()): return self.c.execute(query.replace('?', '%s'),args)
+ def executescript(self,script):
+  for statement in script.split(';'):
+   if statement.strip(): self.c.execute(statement)
+
+@contextmanager
 def conn():
- c=sqlite3.connect(DB,timeout=10); c.row_factory=sqlite3.Row; return c
+ if DATABASE_URL:
+  import psycopg
+  from psycopg.rows import dict_row
+  with psycopg.connect(DATABASE_URL,connect_timeout=15,row_factory=dict_row) as c:
+   yield PgConnection(c)
+ else:
+  c=sqlite3.connect(DB,timeout=10);c.row_factory=sqlite3.Row
+  try:
+   with c: yield c
+  finally:c.close()
 with conn() as c:
  c.executescript('''PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS entries(id TEXT PRIMARY KEY, alias TEXT NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, picture BLOB, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')), created TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')));
  CREATE TABLE IF NOT EXISTS quizzes(id TEXT PRIMARY KEY, alias TEXT NOT NULL, role TEXT NOT NULL, score INTEGER NOT NULL, created TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')));
  CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, expires INTEGER NOT NULL);
+ CREATE INDEX IF NOT EXISTS entry_status ON entries(status,created);''' if not DATABASE_URL else '''
+ CREATE TABLE IF NOT EXISTS entries(id TEXT PRIMARY KEY, alias TEXT NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, picture BYTEA, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')), created TEXT NOT NULL DEFAULT (to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')));
+ CREATE TABLE IF NOT EXISTS quizzes(id TEXT PRIMARY KEY, alias TEXT NOT NULL, role TEXT NOT NULL, score INTEGER NOT NULL, created TEXT NOT NULL DEFAULT (to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')));
+ CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, expires BIGINT NOT NULL);
  CREATE INDEX IF NOT EXISTS entry_status ON entries(status,created);''')
 
 def response(start,status,body,typ='application/json; charset=utf-8',headers=()):
@@ -86,8 +110,8 @@ def rows(c,where='1=1',args=(),limit=''):
 def stats(c,private=False):
  wh='' if private else " WHERE status='approved'"
  cats=[dict(r) for r in c.execute('SELECT role, count(*) AS count FROM entries'+wh+' GROUP BY role')]
- out={'published':c.execute("SELECT count(*) FROM entries WHERE status='approved'").fetchone()[0],'messages':c.execute("SELECT count(*) FROM entries WHERE status='approved' AND kind='رسالة'").fetchone()[0],'art':c.execute("SELECT count(*) FROM entries WHERE status='approved' AND kind!='رسالة'").fetchone()[0],'roles':cats}
- if private:out.update({r['status']:r['n'] for r in c.execute('SELECT status,count(*) n FROM entries GROUP BY status')});out['quizzes']=c.execute('SELECT count(*) FROM quizzes').fetchone()[0]
+ out={'published':c.execute("SELECT count(*) AS total FROM entries WHERE status='approved'").fetchone()['total'],'messages':c.execute("SELECT count(*) AS total FROM entries WHERE status='approved' AND kind='رسالة'").fetchone()['total'],'art':c.execute("SELECT count(*) AS total FROM entries WHERE status='approved' AND kind!='رسالة'").fetchone()['total'],'roles':cats}
+ if private:out.update({r['status']:r['n'] for r in c.execute('SELECT status,count(*) n FROM entries GROUP BY status')});out['quizzes']=c.execute('SELECT count(*) AS total FROM quizzes').fetchone()['total']
  return out
 
 def app(e,start):
@@ -154,7 +178,7 @@ def app(e,start):
        w.writerow(['الرمز','الاسم المستعار','الفئة','النتيجة من 5','التاريخ']); rs=c.execute('SELECT id,alias,role,score,created FROM quizzes ORDER BY created DESC')
       else:
        w.writerow(['الرمز','الاسم المستعار','الفئة','النوع','العنوان','النص','الحالة','التاريخ']);rs=c.execute('SELECT id,alias,role,kind,title,body,status,created FROM entries ORDER BY created DESC')
-      for r in rs:w.writerow([safe(s) for s in r])
+      for r in rs:w.writerow([safe(v) for v in (r.values() if isinstance(r,dict) else r)])
      return response(start,'200 OK',('\ufeff'+b.getvalue()).encode(),'text/csv; charset=utf-8',[('Content-Disposition',f'attachment; filename="{typ if typ=="quiz" else "entries"}.csv"')])
    return reply({'error':'المسار غير موجود'},'404 Not Found')
   if m!='GET':return reply({'error':'طريقة غير مسموحة'},'405 Method Not Allowed')
